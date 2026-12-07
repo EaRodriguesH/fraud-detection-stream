@@ -8,6 +8,7 @@ import com.earhickenbick.fraud.domain.model.ReviewStatus;
 import com.earhickenbick.fraud.domain.model.TransactionEvent;
 import com.earhickenbick.fraud.infrastructure.persistence.ManualReviewCaseRepository;
 import com.earhickenbick.fraud.infrastructure.persistence.ProcessedTransactionRepository;
+import com.earhickenbick.fraud.infrastructure.security.ApiKeyAuthFilter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -96,6 +97,7 @@ class FraudDetectionStreamIntegrationTest {
                 """;
 
         mockMvc.perform(post("/api/v1/transactions")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, "dev-fraud-api-key-change-me")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(txBody))
                 .andExpect(status().isAccepted())
@@ -109,6 +111,7 @@ class FraudDetectionStreamIntegrationTest {
         assertThat(reviewCase.getStatus()).isEqualTo(ReviewStatus.OPEN);
 
         mockMvc.perform(post("/api/v1/review-queue/" + reviewCase.getId() + "/resolve")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, "dev-fraud-api-key-change-me")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -163,6 +166,14 @@ class FraudDetectionStreamIntegrationTest {
         mockMvc.perform(get("/api/v1/rules"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(5));
+    }
+
+    @Test
+    void rejectsMutatingEndpointsWithoutApiKey() throws Exception {
+        mockMvc.perform(post("/api/v1/transactions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isUnauthorized());
     }
 
     private ProcessedTransaction awaitTransaction(String txId, Duration timeout) throws InterruptedException {

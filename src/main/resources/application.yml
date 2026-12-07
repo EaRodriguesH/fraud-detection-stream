@@ -35,6 +35,8 @@ spring:
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
 
 fraud:
+  security:
+    api-key: ${FRAUD_API_KEY:dev-fraud-api-key-change-me}
   topics:
     incoming: ${FRAUD_TOPIC_INCOMING:transactions.incoming}
     decisions: ${FRAUD_TOPIC_DECISIONS:fraud.decisions}

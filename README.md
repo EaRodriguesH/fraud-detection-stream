@@ -50,9 +50,10 @@ docker compose up -d --build
 ### Exemplo rápido de uso
 
 ```bash
-# Ingestão assíncrona via Kafka
-curl -X POST http://localhost:8084/api/v1/transactions \
+# Ingestão assíncrona via Kafka (rotas mutáveis exigem X-API-Key, padrão dev: dev-fraud-api-key-change-me)
+curl -X POST http://127.0.0.1:8084/api/v1/transactions \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-fraud-api-key-change-me" \
   -d '{
     "transactionId": "tx-demo-9001",
     "accountId": "acct-404",
