@@ -10,6 +10,7 @@ import com.earhickenbick.fraud.domain.model.TransactionEvent;
 import com.earhickenbick.fraud.infrastructure.persistence.FraudRuleRepository;
 import com.earhickenbick.fraud.infrastructure.persistence.ManualReviewCaseRepository;
 import com.earhickenbick.fraud.infrastructure.persistence.ProcessedTransactionRepository;
+import com.earhickenbick.fraud.infrastructure.redis.VelocityWindowStore;
 import com.earhickenbick.fraud.infrastructure.security.ApiKeyAuthInterceptor;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -104,6 +105,9 @@ class FraudDetectionStreamIntegrationTest {
     private StringRedisTemplate redisTemplate;
 
     @Autowired
+    private VelocityWindowStore velocityStore;
+
+    @Autowired
     private KafkaTemplate<String, String> kafkaTemplate;
 
     @Autowired
@@ -168,10 +172,9 @@ class FraudDetectionStreamIntegrationTest {
         Instant eightMinAgo = now.minusSeconds(480);
 
         for (int i = 1; i <= 4; i++) {
-            fraudService.processTransaction(new TransactionEvent(
-                    "tx-old-" + i, "acct-win", new BigDecimal("200.00"), "BRL", "GROCERY", "BR", "dev-1",
-                    eightMinAgo.plusSeconds(i)
-            ));
+            Instant ts = eightMinAgo.plusSeconds(i);
+            velocityStore.recordCommitted(
+                    "acct-win", "tx-old-" + i, new BigDecimal("200.00"), "dev-1", ts, ts, 600);
         }
 
         FraudDetectionService.ProcessingOutcome current = fraudService.processTransaction(new TransactionEvent(
@@ -180,6 +183,100 @@ class FraudDetectionStreamIntegrationTest {
 
         assertThat(current.transaction().getDecision()).isEqualTo(FraudDecision.APPROVED);
         assertThat(current.transaction().getTriggeredRulesJson()).doesNotContain("VELOCITY_COUNT_5M");
+    }
+
+    @Test
+    void outboxRepublishesUnpublishedTransactionsToKafka() {
+        Instant now = Instant.now();
+        ProcessedTransaction pending = new ProcessedTransaction(
+                "tx-outbox-001", "acct-outbox", new BigDecimal("6200.00"), "BRL", "ELECTRONICS", "BR",
+                "dev-o1", now, 45, FraudDecision.REVIEW, "[{\"code\":\"HIGH_AMOUNT\"}]", now
+        );
+        txRepository.saveAndFlush(pending);
+        assertThat(txRepository.findById("tx-outbox-001").orElseThrow().getPublishedAt()).isNull();
+
+        int republished = fraudService.republishPendingEvents();
+        assertThat(republished).isGreaterThanOrEqualTo(1);
+        assertThat(txRepository.findById("tx-outbox-001").orElseThrow().getPublishedAt()).isNotNull();
+    }
+
+    @Test
+    void parallelDistinctTransactionsForSameAccountRespectVelocityRule() throws Exception {
+        int total = 20;
+        ExecutorService pool = Executors.newFixedThreadPool(10);
+        CountDownLatch ready = new CountDownLatch(10);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Callable<String>> tasks = new ArrayList<>();
+
+        for (int i = 1; i <= total; i++) {
+            final int idx = i;
+            tasks.add(() -> {
+                if (ready.getCount() > 0) {
+                    ready.countDown();
+                }
+                start.await();
+                String body = """
+                        {
+                          "transactionId": "tx-par-%d",
+                          "accountId": "acct-parallel-vel",
+                          "amount": 200.00,
+                          "currency": "BRL",
+                          "merchantCategory": "RETAIL",
+                          "countryCode": "BR",
+                          "deviceId": "dev-par-1"
+                        }
+                        """.formatted(idx);
+                return mockMvc.perform(post("/api/v1/transactions/evaluate")
+                                .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isCreated())
+                        .andReturn().getResponse().getContentAsString();
+            });
+        }
+
+        List<Future<String>> futures = tasks.stream().map(pool::submit).toList();
+        ready.await();
+        start.countDown();
+
+        long approvedCount = 0;
+        for (Future<String> f : futures) {
+            if (f.get().contains("\"decision\":\"APPROVED\"")) {
+                approvedCount++;
+            }
+        }
+        pool.shutdown();
+
+        assertThat(approvedCount).isLessThanOrEqualTo(4);
+    }
+
+    @Test
+    void backdatedAndDecreasingTimestampsCannotBypassVelocityRule() {
+        Instant twoHoursAgo = Instant.now().minusSeconds(7200);
+        long backdatedReviewed = 0;
+        for (int i = 1; i <= 8; i++) {
+            var res = fraudService.processTransaction(new TransactionEvent(
+                    "tx-back-" + i, "acct-backdated", new BigDecimal("200.00"), "BRL", "RETAIL", "BR",
+                    "dev-b1", twoHoursAgo.plusSeconds(i)
+            ));
+            if (res.transaction().getDecision() != FraudDecision.APPROVED) {
+                backdatedReviewed++;
+            }
+        }
+        assertThat(backdatedReviewed).isEqualTo(4);
+
+        Instant startTs = Instant.now();
+        long decreasingReviewed = 0;
+        for (int i = 0; i < 8; i++) {
+            var res = fraudService.processTransaction(new TransactionEvent(
+                    "tx-dec-" + i, "acct-decreasing", new BigDecimal("200.00"), "BRL", "RETAIL", "BR",
+                    "dev-d1", startTs.minusSeconds(i)
+            ));
+            if (res.transaction().getDecision() != FraudDecision.APPROVED) {
+                decreasingReviewed++;
+            }
+        }
+        assertThat(decreasingReviewed).isEqualTo(4);
     }
 
     @Test

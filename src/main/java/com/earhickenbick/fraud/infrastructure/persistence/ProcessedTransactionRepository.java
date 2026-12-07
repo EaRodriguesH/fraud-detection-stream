@@ -53,4 +53,12 @@ public interface ProcessedTransactionRepository extends JpaRepository<ProcessedT
             WHERE transaction_id = :transactionId AND published_at IS NULL
             """, nativeQuery = true)
     int markPublished(@Param("transactionId") String transactionId, @Param("publishedAt") Instant publishedAt);
+
+    @Query(value = """
+            SELECT * FROM processed_transactions
+            WHERE published_at IS NULL
+            ORDER BY processed_at ASC
+            LIMIT :limit
+            """, nativeQuery = true)
+    java.util.List<ProcessedTransaction> findUnpublished(@Param("limit") int limit);
 }

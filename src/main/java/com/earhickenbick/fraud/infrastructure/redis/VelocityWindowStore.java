@@ -4,11 +4,17 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public interface VelocityWindowStore {
 
     /**
-     * Read-only preview of per-window velocity metrics (including the candidate transaction)
+     * Acquires a per-account distributed lock to serialize velocity preview, DB commit, and Redis write.
+     */
+    <T> T withAccountLock(String accountId, Supplier<T> action);
+
+    /**
+     * Read-only preview of per-window velocity metrics (combining event-time and server-receipt-time windows)
      * and whether the device has been seen before, without mutating Redis.
      */
     VelocitySnapshot previewMetrics(
@@ -17,11 +23,12 @@ public interface VelocityWindowStore {
             BigDecimal amount,
             String deviceId,
             Instant eventTime,
+            Instant receivedTime,
             Set<Integer> windowSecondsSet
     );
 
     /**
-     * Idempotently records a committed transaction in Redis sliding window and known devices set.
+     * Idempotently records a committed transaction in Redis sliding windows (event-time + server-time) and known devices set.
      */
     void recordCommitted(
             String accountId,
@@ -29,6 +36,7 @@ public interface VelocityWindowStore {
             BigDecimal amount,
             String deviceId,
             Instant eventTime,
+            Instant receivedTime,
             int maxRetentionSeconds
     );
 
