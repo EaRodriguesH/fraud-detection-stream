@@ -2,11 +2,14 @@ package com.earhickenbick.fraud.api.error;
 
 import com.earhickenbick.fraud.domain.exception.ConflictException;
 import com.earhickenbick.fraud.domain.exception.ResourceNotFoundException;
+import org.springframework.data.mapping.PropertyReferenceException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 import java.time.Instant;
 import java.util.stream.Collectors;
@@ -22,6 +25,16 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ConflictException.class)
     public ProblemDetail handleConflict(ConflictException ex) {
         return problem(HttpStatus.CONFLICT, "Conflict", ex.getMessage());
+    }
+
+    @ExceptionHandler({
+            PropertyReferenceException.class,
+            MethodArgumentTypeMismatchException.class,
+            HttpMessageNotReadableException.class,
+            IllegalArgumentException.class
+    })
+    public ProblemDetail handleBadRequest(Exception ex) {
+        return problem(HttpStatus.BAD_REQUEST, "Bad request", ex.getMessage());
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

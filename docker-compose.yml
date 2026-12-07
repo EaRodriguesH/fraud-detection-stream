@@ -8,7 +8,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-fraud_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fraud_dev_pass}
     ports:
-      - "${POSTGRES_PORT:-5436}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5436}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fraud_user} -d ${POSTGRES_DB:-fraud_db}"]
       interval: 5s
@@ -18,7 +18,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "${REDIS_PORT:-6380}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -28,7 +28,7 @@ services:
   kafka:
     image: apache/kafka:3.9.0
     ports:
-      - "${KAFKA_HOST_PORT:-9096}:9094"
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9096}:9094"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -78,7 +78,7 @@ services:
       SPRING_DATA_REDIS_PORT: 6379
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     ports:
-      - "${APP_PORT:-8084}:8080"
+      - "127.0.0.1:${APP_PORT:-8084}:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health || exit 1"]
       interval: 10s
