@@ -8,7 +8,7 @@ import com.earhickenbick.fraud.domain.model.ReviewStatus;
 import com.earhickenbick.fraud.domain.model.TransactionEvent;
 import com.earhickenbick.fraud.infrastructure.persistence.ManualReviewCaseRepository;
 import com.earhickenbick.fraud.infrastructure.persistence.ProcessedTransactionRepository;
-import com.earhickenbick.fraud.infrastructure.security.ApiKeyAuthFilter;
+import com.earhickenbick.fraud.infrastructure.security.ApiKeyAuthInterceptor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,6 +27,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -97,7 +98,7 @@ class FraudDetectionStreamIntegrationTest {
                 """;
 
         mockMvc.perform(post("/api/v1/transactions")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, "dev-fraud-api-key-change-me")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, "dev-fraud-api-key-change-me")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(txBody))
                 .andExpect(status().isAccepted())
@@ -111,7 +112,7 @@ class FraudDetectionStreamIntegrationTest {
         assertThat(reviewCase.getStatus()).isEqualTo(ReviewStatus.OPEN);
 
         mockMvc.perform(post("/api/v1/review-queue/" + reviewCase.getId() + "/resolve")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, "dev-fraud-api-key-change-me")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, "dev-fraud-api-key-change-me")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -171,6 +172,16 @@ class FraudDetectionStreamIntegrationTest {
     @Test
     void rejectsMutatingEndpointsWithoutApiKey() throws Exception {
         mockMvc.perform(post("/api/v1/transactions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post(URI.create("/%61pi/v1/transactions"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post(URI.create("/api;x=1/v1/transactions"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isUnauthorized());
