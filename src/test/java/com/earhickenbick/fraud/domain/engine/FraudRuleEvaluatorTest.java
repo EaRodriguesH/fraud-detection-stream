@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -25,7 +26,15 @@ class FraudRuleEvaluatorTest {
         TransactionEvent tx = new TransactionEvent(
                 "tx-1", "acct-1", new BigDecimal("120.00"), "BRL", "GROCERY", "BR", "dev-1", Instant.now());
 
-        var result = evaluator.evaluate(tx, rules, new VelocityWindowStore.VelocitySnapshot(1, new BigDecimal("120.00"), false));
+        var snapshot = new VelocityWindowStore.VelocitySnapshot(
+                Map.of(
+                        300, new VelocityWindowStore.WindowStats(1, new BigDecimal("120.00")),
+                        600, new VelocityWindowStore.WindowStats(1, new BigDecimal("120.00"))
+                ),
+                false
+        );
+
+        var result = evaluator.evaluate(tx, rules, snapshot);
 
         assertThat(result.decision()).isEqualTo(FraudDecision.APPROVED);
         assertThat(result.riskScore()).isZero();
@@ -33,16 +42,26 @@ class FraudRuleEvaluatorTest {
     }
 
     @Test
-    void flagsHighAmountForReview() {
+    void evaluatesEachRuleAgainstItsOwnWindow() {
         List<FraudRule> rules = sampleRules();
         TransactionEvent tx = new TransactionEvent(
-                "tx-2", "acct-1", new BigDecimal("5500.00"), "BRL", "TRAVEL", "BR", "dev-1", Instant.now());
+                "tx-window", "acct-1", new BigDecimal("500.00"), "BRL", "RETAIL", "BR", "dev-1", Instant.now());
 
-        var result = evaluator.evaluate(tx, rules, new VelocityWindowStore.VelocitySnapshot(1, new BigDecimal("5500.00"), false));
+        // Only 1 tx in 300s window, but 5 txs totaling 12000 in 600s window
+        var snapshot = new VelocityWindowStore.VelocitySnapshot(
+                Map.of(
+                        300, new VelocityWindowStore.WindowStats(1, new BigDecimal("500.00")),
+                        600, new VelocityWindowStore.WindowStats(5, new BigDecimal("12000.00"))
+                ),
+                false
+        );
 
-        assertThat(result.decision()).isEqualTo(FraudDecision.REVIEW);
-        assertThat(result.riskScore()).isEqualTo(45);
-        assertThat(result.triggeredRules()).extracting(FraudRuleEvaluator.TriggeredRule::code).containsExactly("HIGH_AMOUNT");
+        var result = evaluator.evaluate(tx, rules, snapshot);
+
+        assertThat(result.triggeredRules())
+                .extracting(FraudRuleEvaluator.TriggeredRule::code)
+                .containsExactly("VELOCITY_AMOUNT_10M");
+        assertThat(result.riskScore()).isEqualTo(35);
     }
 
     @Test
@@ -51,7 +70,15 @@ class FraudRuleEvaluatorTest {
         TransactionEvent tx = new TransactionEvent(
                 "tx-3", "acct-2", new BigDecimal("6000.00"), "BRL", "CRYPTO", "XX", "dev-new", Instant.now());
 
-        var result = evaluator.evaluate(tx, rules, new VelocityWindowStore.VelocitySnapshot(6, new BigDecimal("15000.00"), true));
+        var snapshot = new VelocityWindowStore.VelocitySnapshot(
+                Map.of(
+                        300, new VelocityWindowStore.WindowStats(6, new BigDecimal("15000.00")),
+                        600, new VelocityWindowStore.WindowStats(6, new BigDecimal("15000.00"))
+                ),
+                true
+        );
+
+        var result = evaluator.evaluate(tx, rules, snapshot);
 
         assertThat(result.decision()).isEqualTo(FraudDecision.BLOCKED);
         assertThat(result.riskScore()).isEqualTo(175);

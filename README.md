@@ -33,8 +33,9 @@ Motor de detecção de fraude em tempo quase real em **Java 21**, **Spring Boot 
   - `HIGH_RISK_COUNTRY`: país da transação na lista de alto risco (+30 pts)
   - `NEW_DEVICE_HIGH_VALUE`: dispositivo inédito na conta combinado com valor elevado (+25 pts)
 - **Decisão baseada em score**: `< 40` → `APPROVED`, `40..69` → `REVIEW` (prioridade `MEDIUM`), `>= 70` → `BLOCKED` (prioridade `HIGH`).
-- **Janelas de velocidade em Redis**: `ZADD` + `ZREMRANGEBYSCORE` + `ZRANGEBYSCORE` por conta com TTL automático e `SADD`/`SISMEMBER` para histórico de dispositivos.
-- **Reprocessamento sem duplicar (Idempotência)**: cada `transactionId` é chave primária em `processed_transactions`; reentregas do Kafka ou reenvios manuais são deduplicados antes de alterar as janelas de velocidade no Redis ou criar casos duplicados na fila de revisão.
+- **Janelas de velocidade por regra em Redis**: leitura somente-leitura (`ZRANGEBYSCORE` em `[eventTime - windowSeconds, eventTime]`) calculada individualmente para a `windowSeconds` de cada regra (`300 s` para `VELOCITY_COUNT_5M`, `600 s` para `VELOCITY_AMOUNT_10M`). Timestamps futuros acima de 5 minutos são rejeitados. A gravação no Redis ocorre **somente após o commit** no PostgreSQL.
+- **Reprocessamento idempotente e DLT**: `INSERT ... ON CONFLICT (transaction_id) DO NOTHING` garante deduplicação sob concorrência sem abortar a transação nem poluir o Redis; eventos inválidos ou falhas esgotadas no consumidor Kafka são roteados para `transactions.incoming.DLT` via `DefaultErrorHandler`.
+- **Segurança**: todas as rotas `/api/**` (leitura e escrita) exigem o cabeçalho `X-API-Key` (variável `FRAUD_API_KEY`, padrão de desenvolvimento `dev-fraud-api-key-change-me`). Portas do Docker Compose restritas a `127.0.0.1` e container runtime não-root (`appuser`).
 - **Fila de Revisão Manual (`/api/v1/review-queue`)**: lista casos `OPEN`, `CONFIRMED_FRAUD` e `FALSE_POSITIVE`, permitindo resolução auditada por analista.
 
 ## Como rodar com Docker Compose
@@ -64,9 +65,9 @@ curl -X POST http://127.0.0.1:8084/api/v1/transactions \
     "deviceId": "dev-new-01"
   }'
 
-# Consultar fila de revisão manual e regras
-curl http://localhost:8084/api/v1/review-queue?status=OPEN
-curl http://localhost:8084/api/v1/rules
+# Consultar fila de revisão manual e regras (também exigem X-API-Key)
+curl -H "X-API-Key: dev-fraud-api-key-change-me" http://127.0.0.1:8084/api/v1/review-queue?status=OPEN
+curl -H "X-API-Key: dev-fraud-api-key-change-me" http://127.0.0.1:8084/api/v1/rules
 ```
 
 ## Como rodar os testes

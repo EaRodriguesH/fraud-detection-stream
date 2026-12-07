@@ -55,7 +55,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >
-        for topic in transactions.incoming fraud.decisions fraud.alerts; do
+        for topic in transactions.incoming transactions.incoming.DLT fraud.decisions fraud.alerts; do
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$topic --partitions 3 --replication-factor 1;
         done;
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe

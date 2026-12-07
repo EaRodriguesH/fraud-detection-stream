@@ -23,7 +23,8 @@ CREATE TABLE processed_transactions (
     risk_score INT NOT NULL,
     decision VARCHAR(30) NOT NULL,
     triggered_rules_json TEXT NOT NULL DEFAULT '[]',
-    processed_at TIMESTAMP WITH TIME ZONE NOT NULL
+    processed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    published_at TIMESTAMP WITH TIME ZONE
 );
 
 CREATE INDEX idx_processed_tx_account ON processed_transactions (account_id, processed_at DESC);

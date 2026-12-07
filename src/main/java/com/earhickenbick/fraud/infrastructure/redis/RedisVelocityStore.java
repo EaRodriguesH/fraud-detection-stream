@@ -1,11 +1,14 @@
 package com.earhickenbick.fraud.infrastructure.redis;
 
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 
 @Component
@@ -18,42 +21,87 @@ public class RedisVelocityStore implements VelocityWindowStore {
     }
 
     @Override
-    public VelocitySnapshot recordAndReadWindow(
+    public VelocitySnapshot previewMetrics(
             String accountId,
             String transactionId,
             BigDecimal amount,
             String deviceId,
             Instant eventTime,
-            int maxWindowSeconds
+            Set<Integer> windowSecondsSet
     ) {
-        long nowMs = eventTime.toEpochMilli();
-        long cutoffMs = nowMs - (Math.max(60, maxWindowSeconds) * 1000L);
+        long eventMs = eventTime.toEpochMilli();
+        int maxWindow = windowSecondsSet.stream().mapToInt(Integer::intValue).max().orElse(600);
+        long oldestCutoffMs = eventMs - (Math.max(1, maxWindow) * 1000L);
+
         String txKey = "fraud:velocity:tx:" + accountId;
         String devKey = "fraud:devices:" + accountId;
 
-        String member = transactionId + "|" + amount.toPlainString();
-        redis.opsForZSet().add(txKey, member, nowMs);
-        redis.opsForZSet().removeRangeByScore(txKey, Double.NEGATIVE_INFINITY, cutoffMs - 1);
-        redis.expire(txKey, Duration.ofSeconds(Math.max(300, maxWindowSeconds * 2L)));
+        Set<ZSetOperations.TypedTuple<String>> tuples =
+                redis.opsForZSet().rangeByScoreWithScores(txKey, oldestCutoffMs, eventMs);
 
-        Set<String> members = redis.opsForZSet().rangeByScore(txKey, cutoffMs, Double.POSITIVE_INFINITY);
-        long count = 0;
-        BigDecimal totalAmount = BigDecimal.ZERO;
-        if (members != null) {
-            count = members.size();
-            for (String m : members) {
-                int idx = m.lastIndexOf('|');
-                if (idx > 0 && idx < m.length() - 1) {
-                    totalAmount = totalAmount.add(new BigDecimal(m.substring(idx + 1)));
+        Map<Integer, WindowStats> statsByWindow = new HashMap<>();
+        for (int windowSec : windowSecondsSet) {
+            if (windowSec <= 0) {
+                continue;
+            }
+            long windowStartMs = eventMs - (windowSec * 1000L);
+            long count = 1L; // include candidate transaction
+            BigDecimal total = amount;
+
+            if (tuples != null) {
+                for (ZSetOperations.TypedTuple<String> tuple : tuples) {
+                    String member = tuple.getValue();
+                    Double score = tuple.getScore();
+                    if (member == null || score == null) {
+                        continue;
+                    }
+                    long ts = score.longValue();
+                    if (ts < windowStartMs || ts > eventMs) {
+                        continue;
+                    }
+                    int sep = member.lastIndexOf('|');
+                    if (sep <= 0 || sep >= member.length() - 1) {
+                        continue;
+                    }
+                    String existingTxId = member.substring(0, sep);
+                    if (existingTxId.equals(transactionId)) {
+                        continue; // avoid double counting candidate if already present
+                    }
+                    count++;
+                    total = total.add(new BigDecimal(member.substring(sep + 1)));
                 }
             }
+            statsByWindow.put(windowSec, new WindowStats(count, total));
         }
 
         Boolean alreadyKnown = redis.opsForSet().isMember(devKey, deviceId);
         boolean isNewDevice = !Boolean.TRUE.equals(alreadyKnown);
+
+        return new VelocitySnapshot(statsByWindow, isNewDevice);
+    }
+
+    @Override
+    public void recordCommitted(
+            String accountId,
+            String transactionId,
+            BigDecimal amount,
+            String deviceId,
+            Instant eventTime,
+            int maxRetentionSeconds
+    ) {
+        long eventMs = eventTime.toEpochMilli();
+        long retentionSec = Math.max(3600L, maxRetentionSeconds);
+        long pruneBeforeMs = Instant.now().toEpochMilli() - (retentionSec * 1000L);
+
+        String txKey = "fraud:velocity:tx:" + accountId;
+        String devKey = "fraud:devices:" + accountId;
+
+        String member = transactionId + "|" + amount.toPlainString();
+        redis.opsForZSet().add(txKey, member, eventMs);
+        redis.opsForZSet().removeRangeByScore(txKey, Double.NEGATIVE_INFINITY, pruneBeforeMs);
+        redis.expire(txKey, Duration.ofSeconds(retentionSec * 2L));
+
         redis.opsForSet().add(devKey, deviceId);
         redis.expire(devKey, Duration.ofDays(30));
-
-        return new VelocitySnapshot(count, totalAmount, isNewDevice);
     }
 }

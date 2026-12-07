@@ -46,9 +46,10 @@ public class FraudRuleEvaluator {
             }
             boolean matched = switch (rule.getRuleType()) {
                 case HIGH_AMOUNT -> event.amount().compareTo(rule.getThresholdValue()) >= 0;
-                case VELOCITY_COUNT -> BigDecimal.valueOf(velocity.countInWindow())
+                case VELOCITY_COUNT -> BigDecimal.valueOf(velocity.forWindow(rule.getWindowSeconds()).count())
                         .compareTo(rule.getThresholdValue()) >= 0;
-                case VELOCITY_AMOUNT -> velocity.amountInWindow().compareTo(rule.getThresholdValue()) >= 0;
+                case VELOCITY_AMOUNT -> velocity.forWindow(rule.getWindowSeconds()).totalAmount()
+                        .compareTo(rule.getThresholdValue()) >= 0;
                 case HIGH_RISK_COUNTRY -> extractCountries(rule.getParametersJson())
                         .contains(event.countryCode().trim().toUpperCase());
                 case NEW_DEVICE_HIGH_VALUE -> velocity.isNewDevice()

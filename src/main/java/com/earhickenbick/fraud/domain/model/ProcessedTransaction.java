@@ -52,6 +52,9 @@ public class ProcessedTransaction {
     @Column(name = "processed_at", nullable = false)
     private Instant processedAt;
 
+    @Column(name = "published_at")
+    private Instant publishedAt;
+
     protected ProcessedTransaction() {
     }
 
@@ -95,4 +98,6 @@ public class ProcessedTransaction {
     public FraudDecision getDecision() { return decision; }
     public String getTriggeredRulesJson() { return triggeredRulesJson; }
     public Instant getProcessedAt() { return processedAt; }
+    public Instant getPublishedAt() { return publishedAt; }
+    public void setPublishedAt(Instant publishedAt) { this.publishedAt = publishedAt; }
 }

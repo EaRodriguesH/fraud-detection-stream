@@ -2,13 +2,19 @@ package com.earhickenbick.fraud;
 
 import com.earhickenbick.fraud.application.service.FraudDetectionService;
 import com.earhickenbick.fraud.domain.model.FraudDecision;
+import com.earhickenbick.fraud.domain.model.FraudRule;
 import com.earhickenbick.fraud.domain.model.ManualReviewCase;
 import com.earhickenbick.fraud.domain.model.ProcessedTransaction;
 import com.earhickenbick.fraud.domain.model.ReviewStatus;
 import com.earhickenbick.fraud.domain.model.TransactionEvent;
+import com.earhickenbick.fraud.infrastructure.persistence.FraudRuleRepository;
 import com.earhickenbick.fraud.infrastructure.persistence.ManualReviewCaseRepository;
 import com.earhickenbick.fraud.infrastructure.persistence.ProcessedTransactionRepository;
 import com.earhickenbick.fraud.infrastructure.security.ApiKeyAuthInterceptor;
+import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -17,7 +23,11 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
+import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.test.EmbeddedKafkaBroker;
 import org.springframework.kafka.test.context.EmbeddedKafka;
+import org.springframework.kafka.test.utils.KafkaTestUtils;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -30,10 +40,20 @@ import java.math.BigDecimal;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -41,8 +61,15 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
-@EmbeddedKafka(partitions = 1, topics = {"transactions.incoming", "fraud.decisions", "fraud.alerts"})
+@EmbeddedKafka(partitions = 1, topics = {
+        "transactions.incoming",
+        "transactions.incoming.DLT",
+        "fraud.decisions",
+        "fraud.alerts"
+})
 class FraudDetectionStreamIntegrationTest {
+
+    private static final String API_KEY = "dev-fraud-api-key-change-me";
 
     @Container
     @ServiceConnection
@@ -65,6 +92,9 @@ class FraudDetectionStreamIntegrationTest {
     private FraudDetectionService fraudService;
 
     @Autowired
+    private FraudRuleRepository ruleRepository;
+
+    @Autowired
     private ProcessedTransactionRepository txRepository;
 
     @Autowired
@@ -72,6 +102,12 @@ class FraudDetectionStreamIntegrationTest {
 
     @Autowired
     private StringRedisTemplate redisTemplate;
+
+    @Autowired
+    private KafkaTemplate<String, String> kafkaTemplate;
+
+    @Autowired
+    private EmbeddedKafkaBroker embeddedKafka;
 
     @BeforeEach
     void cleanup() {
@@ -98,7 +134,7 @@ class FraudDetectionStreamIntegrationTest {
                 """;
 
         mockMvc.perform(post("/api/v1/transactions")
-                        .header(ApiKeyAuthInterceptor.HEADER_NAME, "dev-fraud-api-key-change-me")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(txBody))
                 .andExpect(status().isAccepted())
@@ -107,12 +143,13 @@ class FraudDetectionStreamIntegrationTest {
         ProcessedTransaction processed = awaitTransaction("tx-kafka-001", Duration.ofSeconds(15));
         assertThat(processed.getDecision()).isEqualTo(FraudDecision.BLOCKED);
         assertThat(processed.getRiskScore()).isGreaterThanOrEqualTo(70);
+        assertThat(processed.getPublishedAt()).isNotNull();
 
         ManualReviewCase reviewCase = reviewRepository.findByTransactionId("tx-kafka-001").orElseThrow();
         assertThat(reviewCase.getStatus()).isEqualTo(ReviewStatus.OPEN);
 
         mockMvc.perform(post("/api/v1/review-queue/" + reviewCase.getId() + "/resolve")
-                        .header(ApiKeyAuthInterceptor.HEADER_NAME, "dev-fraud-api-key-change-me")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -126,22 +163,185 @@ class FraudDetectionStreamIntegrationTest {
     }
 
     @Test
-    void deduplicatesReprocessedTransactionWithoutDoubleCountingVelocity() {
-        TransactionEvent event = new TransactionEvent(
-                "tx-idem-001", "acct-idem", new BigDecimal("6000.00"), "BRL", "RETAIL", "BR", "dev-1", Instant.now());
+    void respectsPerRuleWindowSoEightMinuteOldTxDoNotTriggerFiveMinuteRule() {
+        Instant now = Instant.now();
+        Instant eightMinAgo = now.minusSeconds(480);
 
-        FraudDetectionService.ProcessingOutcome first = fraudService.processTransaction(event);
-        FraudDetectionService.ProcessingOutcome second = fraudService.processTransaction(event);
+        for (int i = 1; i <= 4; i++) {
+            fraudService.processTransaction(new TransactionEvent(
+                    "tx-old-" + i, "acct-win", new BigDecimal("200.00"), "BRL", "GROCERY", "BR", "dev-1",
+                    eightMinAgo.plusSeconds(i)
+            ));
+        }
 
-        assertThat(first.deduplicated()).isFalse();
-        assertThat(second.deduplicated()).isTrue();
+        FraudDetectionService.ProcessingOutcome current = fraudService.processTransaction(new TransactionEvent(
+                "tx-now-5", "acct-win", new BigDecimal("200.00"), "BRL", "GROCERY", "BR", "dev-1", now
+        ));
+
+        assertThat(current.transaction().getDecision()).isEqualTo(FraudDecision.APPROVED);
+        assertThat(current.transaction().getTriggeredRulesJson()).doesNotContain("VELOCITY_COUNT_5M");
+    }
+
+    @Test
+    void deduplicatesConcurrentRequestsWithout500OrDoubleRedisState() throws Exception {
+        String body = """
+                {
+                  "transactionId": "tx-conc-001",
+                  "accountId": "acct-conc",
+                  "amount": 6000.00,
+                  "currency": "BRL",
+                  "merchantCategory": "RETAIL",
+                  "countryCode": "BR",
+                  "deviceId": "dev-conc-1"
+                }
+                """;
+
+        int concurrency = 12;
+        ExecutorService pool = Executors.newFixedThreadPool(concurrency);
+        CountDownLatch ready = new CountDownLatch(concurrency);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Callable<Integer>> tasks = new ArrayList<>();
+        for (int i = 0; i < concurrency; i++) {
+            tasks.add(() -> {
+                ready.countDown();
+                start.await();
+                return mockMvc.perform(post("/api/v1/transactions/evaluate")
+                                .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andReturn().getResponse().getStatus();
+            });
+        }
+
+        List<Future<Integer>> futures = tasks.stream().map(pool::submit).toList();
+        ready.await();
+        start.countDown();
+
+        List<Integer> statuses = new ArrayList<>();
+        for (Future<Integer> f : futures) {
+            statuses.add(f.get());
+        }
+        pool.shutdown();
+
+        assertThat(statuses.stream().filter(s -> s == 201).count()).isEqualTo(1);
+        assertThat(statuses.stream().filter(s -> s == 200).count()).isEqualTo(concurrency - 1);
         assertThat(txRepository.count()).isEqualTo(1);
         assertThat(reviewRepository.count()).isEqualTo(1);
+        assertThat(redisTemplate.opsForZSet().zCard("fraud:velocity:tx:acct-conc")).isEqualTo(1L);
+    }
+
+    @Test
+    void rejectsFutureTimestampAndRoutesInvalidKafkaEventToDltWithoutTouchingRedis() throws Exception {
+        Instant tomorrow = Instant.now().plusSeconds(86_400);
+        String futureBody = """
+                {
+                  "transactionId": "tx-future-1",
+                  "accountId": "acct-future",
+                  "amount": 100.00,
+                  "currency": "BRL",
+                  "merchantCategory": "RETAIL",
+                  "countryCode": "BR",
+                  "deviceId": "dev-f1",
+                  "timestamp": "%s"
+                }
+                """.formatted(tomorrow.toString());
+
+        mockMvc.perform(post("/api/v1/transactions/evaluate")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(futureBody))
+                .andExpect(status().isBadRequest());
+
+        assertThat(redisTemplate.opsForZSet().zCard("fraud:velocity:tx:acct-future")).isEqualTo(0L);
+        assertThat(redisTemplate.opsForSet().isMember("fraud:devices:acct-future", "dev-f1")).isFalse();
+
+        // Send negative-amount payload directly to Kafka -> must go to DLT without saving in DB or Redis
+        String invalidKafkaPayload = """
+                {
+                  "transactionId": "tx-bad-kafka-1",
+                  "accountId": "acct-bad-kafka",
+                  "amount": -999.00,
+                  "currency": "BRL",
+                  "merchantCategory": "RETAIL",
+                  "countryCode": "BR",
+                  "deviceId": "dev-bad"
+                }
+                """;
+        kafkaTemplate.send("transactions.incoming", "acct-bad-kafka", invalidKafkaPayload).get(5, TimeUnit.SECONDS);
+
+        Map<String, Object> consumerProps = KafkaTestUtils.consumerProps("dlt-verifier", "true", embeddedKafka);
+        consumerProps.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        try (Consumer<String, String> dltConsumer = new DefaultKafkaConsumerFactory<>(
+                consumerProps, new StringDeserializer(), new StringDeserializer()).createConsumer()) {
+            embeddedKafka.consumeFromAnEmbeddedTopic(dltConsumer, "transactions.incoming.DLT");
+            ConsumerRecords<String, String> records = KafkaTestUtils.getRecords(dltConsumer, Duration.ofSeconds(10));
+            assertThat(records.count()).isGreaterThanOrEqualTo(1);
+            assertThat(records.iterator().next().value()).contains("tx-bad-kafka-1");
+        }
+
+        assertThat(txRepository.findById("tx-bad-kafka-1")).isEmpty();
+        assertThat(redisTemplate.opsForZSet().zCard("fraud:velocity:tx:acct-bad-kafka")).isEqualTo(0L);
+    }
+
+    @Test
+    void validatesRuleUpdateAndHandlesConcurrentReviewResolutionWith409() throws Exception {
+        FraudRule rule = ruleRepository.findByCode("HIGH_RISK_COUNTRY").orElseThrow();
+
+        mockMvc.perform(patch("/api/v1/rules/" + rule.getId())
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scoreWeight\":-500}"))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(patch("/api/v1/rules/" + rule.getId())
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"parametersJson\":\"not-valid-json\"}"))
+                .andExpect(status().isBadRequest());
+
+        // Create a REVIEW case and resolve concurrently
+        fraudService.processTransaction(new TransactionEvent(
+                "tx-race-review", "acct-race", new BigDecimal("6000.00"), "BRL", "RETAIL", "BR", "dev-r1", Instant.now()));
+        ManualReviewCase reviewCase = reviewRepository.findByTransactionId("tx-race-review").orElseThrow();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+
+        Callable<Integer> confirmFraud = () -> {
+            ready.countDown();
+            start.await();
+            return mockMvc.perform(post("/api/v1/review-queue/" + reviewCase.getId() + "/resolve")
+                            .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"resolution\":\"CONFIRMED_FRAUD\",\"reviewerUsername\":\"analyst.1\"}"))
+                    .andReturn().getResponse().getStatus();
+        };
+
+        Callable<Integer> falsePositive = () -> {
+            ready.countDown();
+            start.await();
+            return mockMvc.perform(post("/api/v1/review-queue/" + reviewCase.getId() + "/resolve")
+                            .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"resolution\":\"FALSE_POSITIVE\",\"reviewerUsername\":\"analyst.2\"}"))
+                    .andReturn().getResponse().getStatus();
+        };
+
+        Future<Integer> f1 = pool.submit(confirmFraud);
+        Future<Integer> f2 = pool.submit(falsePositive);
+        ready.await();
+        start.countDown();
+
+        List<Integer> statuses = List.of(f1.get(), f2.get());
+        pool.shutdown();
+
+        assertThat(statuses).containsExactlyInAnyOrder(200, 409);
     }
 
     @Test
     void triggersVelocityRuleAcrossRapidTransactionsInRedisWindow() {
-        Instant base = Instant.now();
+        Instant base = Instant.now().minusSeconds(10);
         FraudDetectionService.ProcessingOutcome last = null;
         for (int i = 1; i <= 5; i++) {
             TransactionEvent tx = new TransactionEvent(
@@ -163,14 +363,18 @@ class FraudDetectionStreamIntegrationTest {
     }
 
     @Test
-    void listsConfigurableRulesFromFlywaySeed() throws Exception {
-        mockMvc.perform(get("/api/v1/rules"))
+    void protectsBothReadAndWriteEndpointsWithApiKeyIncludingBypassPaths() throws Exception {
+        // Read endpoints require API key (M5)
+        mockMvc.perform(get("/api/v1/rules")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/transactions")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/review-queue")).andExpect(status().isUnauthorized());
+
+        mockMvc.perform(get("/api/v1/rules")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(5));
-    }
 
-    @Test
-    void rejectsMutatingEndpointsWithoutApiKey() throws Exception {
+        // Write and path-bypass attempts without key -> 401
         mockMvc.perform(post("/api/v1/transactions")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))

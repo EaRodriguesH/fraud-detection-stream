@@ -4,9 +4,14 @@ import com.earhickenbick.fraud.application.service.FraudDetectionService;
 import com.earhickenbick.fraud.domain.model.FraudRule;
 import com.earhickenbick.fraud.domain.model.RuleType;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -52,7 +57,7 @@ public class RuleController {
     }
 
     @PatchMapping("/{id}")
-    public FraudRule update(@PathVariable UUID id, @RequestBody UpdateRuleRequest req) {
+    public FraudRule update(@PathVariable UUID id, @Valid @RequestBody UpdateRuleRequest req) {
         return fraudService.updateRule(id, new FraudDetectionService.UpdateRuleCommand(
                 req.enabled(),
                 req.thresholdValue(),
@@ -63,21 +68,21 @@ public class RuleController {
     }
 
     public record CreateRuleRequest(
-            @NotBlank String code,
-            @NotBlank String name,
+            @NotBlank @Size(max = 64) String code,
+            @NotBlank @Size(max = 150) String name,
             @NotNull RuleType ruleType,
             Boolean enabled,
-            @NotNull BigDecimal thresholdValue,
-            @Min(0) Integer windowSeconds,
-            @Min(1) int scoreWeight,
-            String parametersJson
+            @NotNull @DecimalMin("0.00") @DecimalMax("999999999.99") @Digits(integer = 9, fraction = 2) BigDecimal thresholdValue,
+            @Min(0) @Max(86400) Integer windowSeconds,
+            @Min(1) @Max(1000) int scoreWeight,
+            @Size(max = 4096) String parametersJson
     ) {}
 
     public record UpdateRuleRequest(
             Boolean enabled,
-            BigDecimal thresholdValue,
-            Integer windowSeconds,
-            Integer scoreWeight,
-            String parametersJson
+            @DecimalMin("0.00") @DecimalMax("999999999.99") @Digits(integer = 9, fraction = 2) BigDecimal thresholdValue,
+            @Min(0) @Max(86400) Integer windowSeconds,
+            @Min(1) @Max(1000) Integer scoreWeight,
+            @Size(max = 4096) String parametersJson
     ) {}
 }

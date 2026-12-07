@@ -1,7 +1,9 @@
 package com.earhickenbick.fraud.application.service;
 
 import com.earhickenbick.fraud.domain.engine.FraudRuleEvaluator;
+import com.earhickenbick.fraud.domain.exception.BrokerUnavailableException;
 import com.earhickenbick.fraud.domain.exception.ConflictException;
+import com.earhickenbick.fraud.domain.exception.InvalidInputException;
 import com.earhickenbick.fraud.domain.exception.ResourceNotFoundException;
 import com.earhickenbick.fraud.domain.model.FraudDecision;
 import com.earhickenbick.fraud.domain.model.FraudRule;
@@ -18,26 +20,36 @@ import com.earhickenbick.fraud.infrastructure.redis.VelocityWindowStore;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
+import jakarta.validation.Validator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 @Service
 public class FraudDetectionService {
 
     private static final Logger log = LoggerFactory.getLogger(FraudDetectionService.class);
+    private static final Duration MAX_FUTURE_SKEW = Duration.ofMinutes(5);
+    private static final Duration MAX_PAST_AGE = Duration.ofDays(365);
+    private static final long KAFKA_SEND_TIMEOUT_SECONDS = 5L;
 
     private final FraudRuleRepository ruleRepository;
     private final ProcessedTransactionRepository txRepository;
@@ -46,6 +58,8 @@ public class FraudDetectionService {
     private final FraudRuleEvaluator evaluator;
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
+    private final Validator validator;
+    private final TransactionTemplate transactionTemplate;
     private final String incomingTopic;
     private final String decisionsTopic;
     private final String alertsTopic;
@@ -62,6 +76,8 @@ public class FraudDetectionService {
             FraudRuleEvaluator evaluator,
             KafkaTemplate<String, String> kafkaTemplate,
             ObjectMapper objectMapper,
+            Validator validator,
+            TransactionTemplate transactionTemplate,
             MeterRegistry meterRegistry,
             @Value("${fraud.topics.incoming:transactions.incoming}") String incomingTopic,
             @Value("${fraud.topics.decisions:fraud.decisions}") String decisionsTopic,
@@ -74,6 +90,8 @@ public class FraudDetectionService {
         this.evaluator = evaluator;
         this.kafkaTemplate = kafkaTemplate;
         this.objectMapper = objectMapper;
+        this.validator = validator;
+        this.transactionTemplate = transactionTemplate;
         this.incomingTopic = incomingTopic;
         this.decisionsTopic = decisionsTopic;
         this.alertsTopic = alertsTopic;
@@ -83,40 +101,112 @@ public class FraudDetectionService {
         this.alertsCounter = Counter.builder("fraud.alerts.generated.total").register(meterRegistry);
     }
 
-    public void publishIncoming(TransactionEvent event) {
+    public void publishIncoming(TransactionEvent rawEvent) {
+        TransactionEvent event = validateAndNormalize(rawEvent);
         try {
             String payload = objectMapper.writeValueAsString(event);
-            kafkaTemplate.send(incomingTopic, event.accountId(), payload);
+            kafkaTemplate.send(incomingTopic, event.accountId(), payload)
+                    .get(KAFKA_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new BrokerUnavailableException("Interrupted while publishing transaction to Kafka", ex);
         } catch (Exception ex) {
-            throw new IllegalStateException("Failed to publish transaction event to Kafka", ex);
+            throw new BrokerUnavailableException("Failed to publish transaction event to Kafka broker", ex);
         }
     }
 
-    @Transactional
     public ProcessingOutcome processTransaction(TransactionEvent rawEvent) {
-        TransactionEvent event = new TransactionEvent(
-                rawEvent.transactionId().trim(),
-                rawEvent.accountId().trim(),
-                rawEvent.amount(),
-                rawEvent.currency().trim().toUpperCase(),
-                rawEvent.merchantCategory().trim().toUpperCase(),
-                rawEvent.countryCode().trim().toUpperCase(),
-                rawEvent.deviceId().trim(),
-                rawEvent.timestamp() != null ? rawEvent.timestamp() : Instant.now()
-        );
+        TransactionEvent event = validateAndNormalize(rawEvent);
 
+        // Fast-path idempotency check
         Optional<ProcessedTransaction> existing = txRepository.findById(event.transactionId());
         if (existing.isPresent()) {
+            ProcessedTransaction found = existing.get();
             deduplicatedCounter.increment();
-            log.debug("Deduplicated transaction {} (already processed as {})",
-                    event.transactionId(), existing.get().getDecision());
-            return new ProcessingOutcome(existing.get(), true);
+            // Ensure post-commit side effects complete if a previous delivery failed before publishing
+            if (found.getPublishedAt() == null) {
+                publishPostCommitEvents(found);
+            }
+            return new ProcessingOutcome(found, true);
         }
 
         List<FraudRule> activeRules = ruleRepository.findByEnabledTrueOrderByCodeAsc();
-        int maxWindow = activeRules.stream().mapToInt(FraudRule::getWindowSeconds).max().orElse(600);
+        Set<Integer> ruleWindows = activeRules.stream()
+                .map(FraudRule::getWindowSeconds)
+                .filter(w -> w > 0)
+                .collect(Collectors.toSet());
+        int maxWindow = ruleWindows.stream().mapToInt(Integer::intValue).max().orElse(600);
 
-        VelocityWindowStore.VelocitySnapshot velocity = velocityStore.recordAndReadWindow(
+        // Read-only velocity preview (does NOT mutate Redis before PostgreSQL commit)
+        VelocityWindowStore.VelocitySnapshot preview = velocityStore.previewMetrics(
+                event.accountId(),
+                event.transactionId(),
+                event.amount(),
+                event.deviceId(),
+                event.timestamp(),
+                ruleWindows
+        );
+
+        FraudRuleEvaluator.EvaluationResult eval = evaluator.evaluate(event, activeRules, preview);
+        String triggeredJson = toJson(eval.triggeredRules());
+        Instant now = Instant.now();
+
+        CommitResult committed = transactionTemplate.execute(status -> {
+            int inserted = txRepository.insertIdempotent(
+                    event.transactionId(),
+                    event.accountId(),
+                    event.amount(),
+                    event.currency(),
+                    event.merchantCategory(),
+                    event.countryCode(),
+                    event.deviceId(),
+                    event.timestamp(),
+                    eval.riskScore(),
+                    eval.decision().name(),
+                    triggeredJson,
+                    now
+            );
+
+            if (inserted == 0) {
+                ProcessedTransaction winner = txRepository.findById(event.transactionId())
+                        .orElseThrow(() -> new ConflictException("Concurrent idempotency conflict for " + event.transactionId()));
+                return new CommitResult(winner, true);
+            }
+
+            if (eval.decision() == FraudDecision.REVIEW || eval.decision() == FraudDecision.BLOCKED) {
+                ReviewPriority priority = eval.decision() == FraudDecision.BLOCKED
+                        ? ReviewPriority.HIGH
+                        : ReviewPriority.MEDIUM;
+                reviewRepository.insertIdempotent(
+                        UUID.randomUUID(),
+                        event.transactionId(),
+                        event.accountId(),
+                        event.amount(),
+                        eval.riskScore(),
+                        priority.name(),
+                        triggeredJson,
+                        now
+                );
+            }
+
+            ProcessedTransaction saved = txRepository.findById(event.transactionId()).orElseThrow();
+            return new CommitResult(saved, false);
+        });
+
+        if (committed == null) {
+            throw new IllegalStateException("Transaction commit returned null for " + event.transactionId());
+        }
+
+        if (committed.deduplicated()) {
+            deduplicatedCounter.increment();
+            if (committed.transaction().getPublishedAt() == null) {
+                publishPostCommitEvents(committed.transaction());
+            }
+            return new ProcessingOutcome(committed.transaction(), true);
+        }
+
+        // PostgreSQL commit succeeded -> now apply idempotent post-commit side effects
+        velocityStore.recordCommitted(
                 event.accountId(),
                 event.transactionId(),
                 event.amount(),
@@ -125,57 +215,64 @@ public class FraudDetectionService {
                 maxWindow
         );
 
-        FraudRuleEvaluator.EvaluationResult eval = evaluator.evaluate(event, activeRules, velocity);
-        String triggeredJson = toJson(eval.triggeredRules());
-        Instant now = Instant.now();
-
-        ProcessedTransaction record = new ProcessedTransaction(
-                event.transactionId(),
-                event.accountId(),
-                event.amount(),
-                event.currency(),
-                event.merchantCategory(),
-                event.countryCode(),
-                event.deviceId(),
-                event.timestamp(),
-                eval.riskScore(),
-                eval.decision(),
-                triggeredJson,
-                now
-        );
-
-        try {
-            txRepository.saveAndFlush(record);
-        } catch (DataIntegrityViolationException ex) {
-            deduplicatedCounter.increment();
-            ProcessedTransaction concurrent = txRepository.findById(event.transactionId()).orElseThrow(() -> ex);
-            return new ProcessingOutcome(concurrent, true);
-        }
-
         processedCounter.increment();
-
-        if (eval.decision() == FraudDecision.REVIEW || eval.decision() == FraudDecision.BLOCKED) {
-            ReviewPriority priority = eval.decision() == FraudDecision.BLOCKED
-                    ? ReviewPriority.HIGH
-                    : ReviewPriority.MEDIUM;
-            if (reviewRepository.findByTransactionId(event.transactionId()).isEmpty()) {
-                reviewRepository.save(new ManualReviewCase(
-                        UUID.randomUUID(),
-                        event.transactionId(),
-                        event.accountId(),
-                        event.amount(),
-                        eval.riskScore(),
-                        priority,
-                        triggeredJson,
-                        now
-                ));
-            }
+        if (committed.transaction().getDecision() == FraudDecision.REVIEW
+                || committed.transaction().getDecision() == FraudDecision.BLOCKED) {
             alertsCounter.increment();
-            publishJsonSafe(alertsTopic, event.accountId(), record);
         }
 
-        publishJsonSafe(decisionsTopic, event.accountId(), record);
-        return new ProcessingOutcome(record, false);
+        publishPostCommitEvents(committed.transaction());
+        return new ProcessingOutcome(committed.transaction(), false);
+    }
+
+    private void publishPostCommitEvents(ProcessedTransaction record) {
+        try {
+            String json = objectMapper.writeValueAsString(record);
+            if (record.getDecision() == FraudDecision.REVIEW || record.getDecision() == FraudDecision.BLOCKED) {
+                kafkaTemplate.send(alertsTopic, record.getAccountId(), json)
+                        .get(KAFKA_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            kafkaTemplate.send(decisionsTopic, record.getAccountId(), json)
+                    .get(KAFKA_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            transactionTemplate.executeWithoutResult(
+                    status -> txRepository.markPublished(record.getTransactionId(), Instant.now()));
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            log.warn("Interrupted while publishing decision for {}", record.getTransactionId());
+        } catch (Exception ex) {
+            log.warn("Post-commit Kafka publish failed for {} (will retry on redelivery): {}",
+                    record.getTransactionId(), ex.getMessage());
+        }
+    }
+
+    private TransactionEvent validateAndNormalize(TransactionEvent raw) {
+        if (raw == null) {
+            throw new InvalidInputException("Transaction event body is required");
+        }
+        Set<ConstraintViolation<TransactionEvent>> violations = validator.validate(raw);
+        if (!violations.isEmpty()) {
+            throw new ConstraintViolationException(violations);
+        }
+
+        Instant now = Instant.now();
+        Instant ts = raw.timestamp() != null ? raw.timestamp() : now;
+        if (ts.isAfter(now.plus(MAX_FUTURE_SKEW))) {
+            throw new InvalidInputException("Transaction timestamp cannot be more than 5 minutes in the future");
+        }
+        if (ts.isBefore(now.minus(MAX_PAST_AGE))) {
+            throw new InvalidInputException("Transaction timestamp is older than allowed retention window (365 days)");
+        }
+
+        return new TransactionEvent(
+                raw.transactionId().trim(),
+                raw.accountId().trim(),
+                raw.amount(),
+                raw.currency().trim().toUpperCase(),
+                raw.merchantCategory().trim().toUpperCase(),
+                raw.countryCode().trim().toUpperCase(),
+                raw.deviceId().trim(),
+                ts
+        );
     }
 
     @Transactional(readOnly = true)
@@ -203,6 +300,7 @@ public class FraudDetectionService {
         if (ruleRepository.findByCode(code).isPresent()) {
             throw new ConflictException("Fraud rule already exists with code: " + code);
         }
+        String validatedParams = validateParametersJson(cmd.parametersJson());
         FraudRule rule = new FraudRule(
                 UUID.randomUUID(),
                 code,
@@ -212,7 +310,7 @@ public class FraudDetectionService {
                 cmd.thresholdValue(),
                 cmd.windowSeconds(),
                 cmd.scoreWeight(),
-                cmd.parametersJson(),
+                validatedParams,
                 Instant.now()
         );
         return ruleRepository.save(rule);
@@ -226,7 +324,7 @@ public class FraudDetectionService {
         if (cmd.thresholdValue() != null) rule.setThresholdValue(cmd.thresholdValue());
         if (cmd.windowSeconds() != null) rule.setWindowSeconds(cmd.windowSeconds());
         if (cmd.scoreWeight() != null) rule.setScoreWeight(cmd.scoreWeight());
-        if (cmd.parametersJson() != null) rule.setParametersJson(cmd.parametersJson());
+        if (cmd.parametersJson() != null) rule.setParametersJson(validateParametersJson(cmd.parametersJson()));
         rule.setUpdatedAt(Instant.now());
         return ruleRepository.save(rule);
     }
@@ -244,20 +342,29 @@ public class FraudDetectionService {
         if (resolution == ReviewStatus.OPEN) {
             throw new ConflictException("Resolution must be CONFIRMED_FRAUD or FALSE_POSITIVE");
         }
-        ManualReviewCase reviewCase = reviewRepository.findById(caseId)
-                .orElseThrow(() -> new ResourceNotFoundException("Manual review case not found: " + caseId));
-        if (reviewCase.getStatus() != ReviewStatus.OPEN) {
-            throw new ConflictException("Case already resolved as " + reviewCase.getStatus());
+        if (!reviewRepository.existsById(caseId)) {
+            throw new ResourceNotFoundException("Manual review case not found: " + caseId);
         }
-        reviewCase.resolve(resolution, reviewer, notes, Instant.now());
-        return reviewRepository.save(reviewCase);
+        int updated = reviewRepository.resolveIfOpen(caseId, resolution.name(), reviewer.trim(), notes, Instant.now());
+        if (updated == 0) {
+            ManualReviewCase current = reviewRepository.findById(caseId).orElseThrow();
+            throw new ConflictException("Case already resolved as " + current.getStatus());
+        }
+        return reviewRepository.findById(caseId).orElseThrow();
     }
 
-    private void publishJsonSafe(String topic, String key, Object payload) {
+    private String validateParametersJson(String raw) {
+        String value = (raw == null || raw.isBlank()) ? "{}" : raw;
         try {
-            kafkaTemplate.send(topic, key, objectMapper.writeValueAsString(payload));
+            var tree = objectMapper.readTree(value);
+            if (!tree.isObject()) {
+                throw new InvalidInputException("parametersJson must be a valid JSON object");
+            }
+            return value;
+        } catch (InvalidInputException ex) {
+            throw ex;
         } catch (Exception ex) {
-            log.warn("Failed to publish to topic {}: {}", topic, ex.getMessage());
+            throw new InvalidInputException("parametersJson must be valid JSON");
         }
     }
 
@@ -268,6 +375,8 @@ public class FraudDetectionService {
             return "[]";
         }
     }
+
+    private record CommitResult(ProcessedTransaction transaction, boolean deduplicated) {}
 
     public record ProcessingOutcome(ProcessedTransaction transaction, boolean deduplicated) {}
 
